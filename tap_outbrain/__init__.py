@@ -6,83 +6,76 @@ import argparse
 import base64
 import copy
 import datetime
-import dateutil.parser
 import json
 import os
 import sys
 import time
+import dateutil.parser
 
-import backoff
-import requests
 import singer
+from singer import utils
 
-import tap_outbrain.schemas as schemas
+from tap_outbrain.client import OutbrainClient
+from tap_outbrain.discover import discover
+from tap_outbrain import streams
+from typing import Dict
+from requests.auth import HTTPBasicAuth
 
-logger = singer.get_logger()
+
+LOGGER = singer.get_logger()
 
 BASE_URL = 'https://api.outbrain.com/amplify/v0.1'
+CONFIG = {}
 
 DEFAULT_STATE = {
-    'campaign_performance': {},
-    'link_performance': {}
+    'campaign_performance': {}
 }
 
 DEFAULT_START_DATE = '2016-08-01'
 
+# We can retrieve at most 2 campaigns per minute. We only have 5.5 hours
+# to run so that works out to about 660 (120 campaigns per hour * 5.5 =
+# 660) campaigns.
+TAP_CAMPAIGN_COUNT_ERROR_CEILING = 660
+MARKETERS_CAMPAIGNS_MAX_LIMIT = 50
+# This is an arbitrary limit and can be tuned later down the road if we
+# see need for it. (Tested with 200 at least)
+REPORTS_MARKETERS_PERIODIC_MAX_LIMIT = 100
 
-def giveup(error):
-    logger.error(error.response.text)
-    response = error.response
-    return not (response.status_code == 429 or
-                response.status_code >= 500)
+
+class StreamSelectionError(Exception):
+    """Raised when required stream is not selected for sync."""
+    pass
 
 
-@backoff.on_exception(backoff.constant,
-                      (requests.exceptions.RequestException),
-                      jitter=backoff.random_jitter,
-                      max_tries=5,
-                      giveup=giveup,
-                      interval=30)
-def request(url, access_token, params={}):
-    logger.info("Making request: GET {} {}".format(url, params))
+def get_abs_path(path):
+    """
+    Return full path for the current file
+    """
+    return os.path.join(os.path.dirname(os.path.realpath(__file__)), path)
 
-    try:
-        response = requests.get(
-            url,
-            headers={'OB-TOKEN-V1': access_token},
-            params=params)
-    except e:
-        logger.exception(e)
 
-    logger.info("Got response code: {}".format(response.status_code))
+def request(url, access_token, params):
+    headers = {'OB-TOKEN-V1': access_token}
+    if 'user_agent' in CONFIG:
+        headers['User-Agent'] = CONFIG['user_agent']
 
-    response.raise_for_status()
-    return response
+    return OutbrainClient().make_request('GET', url, headers=headers, params=params)
 
 
 def generate_token(username, password):
-    logger.info("Generating new token using basic auth.")
+    LOGGER.info("Generating new token using basic auth.")
+    auth = HTTPBasicAuth(username, password)
 
-    encoded = base64.b64encode(bytes('{}:{}'.format(username, password),
-                                     'utf-8')) \
-                    .decode('utf-8')
-
-    response = requests.get(
-        '{}/login'.format(BASE_URL),
-        headers={'Authorization': 'Basic {}'.format(encoded)})
-    response.raise_for_status()
-
-    logger.info("Got response code: {}".format(response.status_code))
-
-    return response.json().get('OB-TOKEN-V1')
+    resp = OutbrainClient().make_request('GET', f'{BASE_URL}/login', auth=auth)
+    return resp.json().get('OB-TOKEN-V1')
 
 
-def parse_datetime(datetime):
-    dt = dateutil.parser.parse(datetime)
+def parse_datetime(date_time):
+    parsed_datetime = dateutil.parser.parse(date_time)
 
-    # TODO the assumption is that the timestamp comes in in UTC, but that
-    #      may not be true. verify w/ outbrain.
-    return dt.isoformat('T') + 'Z'
+    # the assumption is that the timestamp comes in in UTC
+    return parsed_datetime.isoformat('T') + 'Z'
 
 
 def parse_performance(result, extra_fields):
@@ -137,19 +130,6 @@ def sync_campaign_performance(state, access_token, account_id, campaign_id):
         {'campaignId': campaign_id})
 
 
-def sync_link_performance(state, access_token, account_id, campaign_id,
-                          link_id):
-    return sync_performance(
-        state,
-        access_token,
-        account_id,
-        'link_performance',
-        link_id,
-        {'promotedLinkId': link_id},
-        {'campaignId': campaign_id,
-         'linkId': link_id})
-
-
 def sync_performance(state, access_token, account_id, table_name, state_sub_id,
                      extra_params, extra_persist_fields):
     """
@@ -159,39 +139,36 @@ def sync_performance(state, access_token, account_id, table_name, state_sub_id,
     - `state`: state map
     - `access_token`: access token for Outbrain Amplify API
     - `account_id`: Outbrain marketer ID
-    - `table_name`: the table name to use. At present, one of
-                    `campaign_performance` or `link_performance`.
+    - `table_name`: the table name to use. At present:
+      `campaign_performance`
     - `state_sub_id`: the id to use within the state map to identify this
                       sub-object. For example,
 
-                        state['link_performance'][link_id]
+                        state['campaign_performance'][state_sub_id]
 
-                      is used for the `link_performance` table.
+                      is used for the `campaign_performance` table.
     - `extra_params`: extra params sent to the Outbrain API
     - `extra_persist_fields`: extra fields pushed into the destination data.
                               For example:
 
-                                {'campaignId': '000b...',
-                                 'promotedLinkId': '000a...'}
-
-                              is used for `link_performance`.
+                                {'campaignId': '000b...'}
     """
     # sync 2 days before last saved date, or DEFAULT_START_DATE
     from_date = datetime.datetime.strptime(
         state.get(table_name, {})
-             .get(state_sub_id, DEFAULT_START_DATE),
+        .get(state_sub_id, DEFAULT_START_DATE),
         '%Y-%m-%d').date() - datetime.timedelta(days=2)
 
     to_date = datetime.date.today()
 
-    interval_in_days = 100
+    interval_in_days = REPORTS_MARKETERS_PERIODIC_MAX_LIMIT
 
     date_ranges = get_date_ranges(from_date, to_date, interval_in_days)
 
     last_request_start = None
 
     for date_range in date_ranges:
-        logger.info(
+        LOGGER.info(
             'Pulling {} for {} from {} to {}'
             .format(table_name,
                     extra_persist_fields,
@@ -202,26 +179,34 @@ def sync_performance(state, access_token, account_id, table_name, state_sub_id,
             'from': date_range.get('from_date'),
             'to': date_range.get('to_date'),
             'breakdown': 'daily',
-            'limit': 100,
+            'limit': REPORTS_MARKETERS_PERIODIC_MAX_LIMIT,
             'sort': '+fromDate',
             'includeArchivedCampaigns': True,
         }
         params.update(extra_params)
 
-        last_request_start = time.time()
+        last_request_start = utils.now()
         response = request(
             '{}/reports/marketers/{}/periodic'.format(BASE_URL, account_id),
             access_token,
-            params)
-        last_request_end = time.time()
+            params).json()
+        if REPORTS_MARKETERS_PERIODIC_MAX_LIMIT < response.get('totalResults'):
+            LOGGER.warn('More performance data (`{}`) than the tap can currently retrieve (`{}`)'.format(
+                response.get('totalResults'), REPORTS_MARKETERS_PERIODIC_MAX_LIMIT))
+        else:
+            LOGGER.info('Syncing `{}` rows of performance data for campaign `{}`. Requested `{}`.'.format(
+                response.get('totalResults'), state_sub_id, REPORTS_MARKETERS_PERIODIC_MAX_LIMIT))
+        last_request_end = utils.now()
 
-        logger.info('Done in {} sec'.format(time.time() - last_request_start))
+        LOGGER.info('Done in {} sec'.format(
+            last_request_end.timestamp() - last_request_start.timestamp()))
 
         performance = [
             parse_performance(result, extra_persist_fields)
-            for result in response.json().get('results')]
+            for result in response.get('results')]
 
-        singer.write_records(table_name, performance)
+        for record in performance:
+            singer.write_record(table_name, record, time_extracted=last_request_end)
 
         last_record = performance[-1]
         new_from_date = last_record.get('fromDate')
@@ -232,9 +217,9 @@ def sync_performance(state, access_token, account_id, table_name, state_sub_id,
         from_date = new_from_date
 
         if last_request_start is not None and \
-           (time.time() - last_request_end) < 30:
-            to_sleep = 30 - (time.time() - last_request_end)
-            logger.info(
+           (time.time() - last_request_end.timestamp()) < 30:
+            to_sleep = 30 - (time.time() - last_request_end.timestamp())
+            LOGGER.info(
                 'Limiting to 2 requests per minute. Sleeping {} sec '
                 'before making the next reporting request.'
                 .format(to_sleep))
@@ -251,168 +236,137 @@ def parse_campaign(campaign):
     return campaign
 
 
-def sync_campaigns(state, access_token, account_id):
-    logger.info('Syncing campaigns.')
-
-    start = time.time()
-    response = request(
+def get_campaigns_page(account_id, access_token, offset):
+    # NOTE: We probably should be more aggressive about ensuring that the
+    # response was successful.
+    return request(
         '{}/marketers/{}/campaigns'.format(BASE_URL, account_id),
-        access_token, {})
+        access_token, {'limit': MARKETERS_CAMPAIGNS_MAX_LIMIT,
+                       'offset': offset}).json()
 
+
+def get_campaign_pages(account_id, access_token):
+    more_campaigns = True
+    offset = 0
+
+    while more_campaigns:
+        LOGGER.info('Retrieving campaigns from offset `{}`'.format(
+            offset))
+        campaign_page = get_campaigns_page(account_id, access_token,
+                                           offset)
+        if TAP_CAMPAIGN_COUNT_ERROR_CEILING < campaign_page.get('totalCount'):
+            msg = 'Tap found `{}` campaigns which is more than can be retrieved in the alloted time (`{}`).'.format(
+                campaign_page.get('totalCount'), TAP_CAMPAIGN_COUNT_ERROR_CEILING)
+            LOGGER.error(msg)
+            raise Exception(msg)
+        LOGGER.info('Retrieved offset `{}` campaigns out of `{}`'.format(
+            offset, campaign_page.get('totalCount')))
+        yield campaign_page
+        if (offset + MARKETERS_CAMPAIGNS_MAX_LIMIT) < campaign_page.get('totalCount'):
+            offset += MARKETERS_CAMPAIGNS_MAX_LIMIT
+        else:
+            more_campaigns = False
+
+    LOGGER.info('Finished retrieving `{}` campaigns'.format(
+        campaign_page.get('totalCount')))
+
+
+def sync_campaign_page(state, access_token, account_id, campaign_page, selected_streams):
     campaigns = [parse_campaign(campaign) for campaign
-                 in response.json().get('campaigns', [])]
+                 in campaign_page.get('campaigns', [])]
 
-    singer.write_records('campaigns', campaigns)
-
-    logger.info('Done in {} sec.'.format(time.time() - start))
-
-    campaigns_done = 0
+    if streams.CampaignPerformance.name not in selected_streams:
+        LOGGER.info("Skipping sync for campaign performance")
+        return
 
     for campaign in campaigns:
-        # commenting this for now because it makes the integration take too
-        # long for users with many campaigns. outbrain rate limits requests
-        # to the reporting API at about 2 requests per minute. if we can
-        # get them to raise that, this can be uncommented and will work great.
-        #    - Connor (@cmcarthur on Github)
-        #
-        # sync_links(state, access_token, account_id, campaign.get('id'))
-
+        singer.write_record('campaigns', campaign,
+                            time_extracted=utils.now())
         sync_campaign_performance(state, access_token, account_id,
                                   campaign.get('id'))
 
-        campaigns_done = campaigns_done + 1
 
-        logger.info(
-            '{} of {} campaigns fully synced.'
-            .format(campaigns_done, len(campaigns)))
+def sync_campaigns(state, access_token, account_id, selected_streams):
+    LOGGER.info('Syncing campaigns.')
 
-    logger.info('Done!')
+    for campaign_page in get_campaign_pages(account_id, access_token):
+        sync_campaign_page(state, access_token, account_id, campaign_page, selected_streams)
 
+    LOGGER.info('Done!')
 
-def parse_link(link):
-    link['creationTime'] = parse_datetime(link.get('creationTime'))
-    link['lastModified'] = parse_datetime(link.get('lastModified'))
+def do_discover():
+    LOGGER.info("Starting discovery")
+    catalog = discover()
+    json.dump(catalog.to_dict(), sys.stdout, indent=2)
+    LOGGER.info("Finished discover")
 
-    return link
-
-
-def sync_links(state, access_token, account_id, campaign_id):
-    processed_count = 0
-    total_count = -1
-    fully_synced_count = 0
-    limit = 100
-
-    while processed_count != total_count:
-        logger.info(
-            'Syncing {} links for campaign {} starting from offset {}'
-            .format(limit,
-                    campaign_id,
-                    processed_count))
-
-        start = time.time()
-        response = request(
-            '{}/campaigns/{}/promotedLinks'.format(BASE_URL, campaign_id),
-            access_token, {
-                'limit': 100,
-                'offset': processed_count
-            })
-
-        links = [parse_link(link) for link
-                 in response.json().get('promotedLinks', [])]
-
-        singer.write_records('links', links)
-
-        total_count = response.json().get('totalCount')
-        processed_count = processed_count + len(links)
-
-        for link in links:
-            logger.info(
-                'Syncing link performance for link {} of {}.'.format(
-                    fully_synced_count,
-                    total_count))
-
-            sync_link_performance(state, access_token, account_id, campaign_id,
-                                  link.get('id'))
-
-            fully_synced_count = fully_synced_count + 1
-
-        logger.info('Done in {} sec, processed {} of {} links.'
-                    .format(time.time() - start,
-                            processed_count,
-                            total_count))
-
-    logger.info('Done syncing links for campaign {}.'.format(campaign_id))
-
-
-def do_sync(args):
+def do_sync(catalog: singer.Catalog, config: Dict, state):
+    #pylint: disable=global-statement
     global DEFAULT_START_DATE
-    state = DEFAULT_STATE
 
-    with open(args.config) as config_file:
-        config = json.load(config_file)
-    missing_keys = []
-    if 'username' not in config:
-        missing_keys.append('username')
-    else:
-        username = config['username']
+    CONFIG.update(config)
 
-    if 'password' not in config:
-        missing_keys.append('password')
-    else:
-        password = config['password']
+    DEFAULT_START_DATE = config.get('start_date')[:10]
 
-    if 'account_id' not in config:
-        missing_keys.append('account_id')
-    else:
-        account_id = config['account_id']
-
-    if 'start_date' not in config:
-        missing_keys.append('start_date')
-    else:
-        # only want the date
-        DEFAULT_START_DATE = config['start_date'][:10]
-
-    if len(missing_keys) > 0:
-        logger.fatal("Missing {}.".format(", ".join(missing_keys)))
+    access_token = config.get('access_token') or generate_token(config.get('username'), config.get('password'))
+    if access_token is None:
+        LOGGER.fatal("Failed to generate a new access token.")
         raise RuntimeError
 
-    access_token = config.get('access_token')
+    # NEVER RAISE THIS ABOVE DEBUG!
+    LOGGER.debug('Using access token `{}`'.format(access_token))
 
-    if access_token is None:
-        access_token = generate_token(username, password)
+    selected_streams = []
+    for stream in catalog.get_selected_streams(state):
+        selected_streams.append(stream.stream)
+    LOGGER.info("selected_streams: {}".format(selected_streams))
 
-    if access_token is None:
-        logger.fatal("Failed to generate a new access token.")
-        raise RuntimeError
+    # Sync only for campaigns as Parent and campaign_performance as child
+    if streams.Campaign.name in selected_streams:
+        schema_path = get_abs_path(f"schemas/{streams.Campaign.name}.json")
+        with open(schema_path) as f:
+            campaign = json.load(f)
+        singer.write_schema(streams.Campaign.name,
+                            campaign,
+                            key_properties=streams.Campaign.key_properties)
+    else:
+        msg = "Stream campaign is not selected for sync"
+        LOGGER.error(msg)
+        raise StreamSelectionError(msg)
+
+    if streams.CampaignPerformance.name in selected_streams:
+        schema_path = get_abs_path(f"schemas/{streams.CampaignPerformance.name}.json")
+        with open(schema_path) as f:
+            campaign_performance = json.load(f)
+        singer.write_schema(streams.CampaignPerformance.name,
+                            campaign_performance,
+                            key_properties=streams.CampaignPerformance.key_properties,
+                            bookmark_properties=streams.CampaignPerformance.bookmark_properties)
+
+    sync_campaigns(state, access_token, config.get('account_id'), selected_streams)
 
 
-    singer.write_schema('campaigns',
-                        schemas.campaign,
-                        key_properties=["id"])
-    singer.write_schema('campaign_performance',
-                        schemas.campaign_performance,
-                        key_properties=["campaignId", "fromDate"])
-    singer.write_schema('links',
-                        schemas.link,
-                        key_properties=["id"])
-    singer.write_schema('link_performance',
-                        schemas.link_performance,
-                        key_properties=["campaignId", "linkId", "fromDate"])
+def main_impl():
+    args = singer.utils.parse_args(
+        required_config_keys=[
+            'account_id',
+            'username',
+            'password',
+            'start_date'])
 
-    sync_campaigns(state, access_token, account_id)
+    if args.discover:
+        do_discover()
+    elif args.catalog:
+        state = args.state or DEFAULT_STATE
+        do_sync(args.catalog, args.config, state)
 
 
 def main():
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument(
-        '-c', '--config', help='Config file', required=True)
-    parser.add_argument(
-        '-s', '--state', help='State file')
-
-    args = parser.parse_args()
-
-    do_sync(args)
+    try:
+        main_impl()
+    except Exception as exc:
+        LOGGER.critical(exc)
+        raise exc
 
 
 if __name__ == '__main__':
